@@ -241,6 +241,24 @@ pub async fn get_cta_bus_gtfs_rt(
     }
 
 
+    let entities = process_cta_data(gtfs, all_vehicles, all_predictions);
+
+    Ok(FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            incrementality: None,
+            timestamp: Some(std::time::SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
+            feed_version: None
+        },
+        entity: entities,
+    })
+}
+
+    pub fn process_cta_data(
+    gtfs: &gtfs_structures::Gtfs,
+    all_vehicles: Vec<Vehicle>,
+    all_predictions: HashMap<String, Vec<Prediction>>,
+) -> Vec<FeedEntity> {
     let mut entities = Vec::new();
 
     // optimized lookup
@@ -370,15 +388,7 @@ pub async fn get_cta_bus_gtfs_rt(
         entities.push(entity);
     }
 
-    Ok(FeedMessage {
-        header: FeedHeader {
-            gtfs_realtime_version: "2.0".to_string(),
-            incrementality: None,
-            timestamp: Some(std::time::SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
-            feed_version: None
-        },
-        entity: entities,
-    })
+    entities
 }
 
 fn match_trip(
@@ -462,37 +472,93 @@ fn service_runs_on_date(gtfs: &gtfs_structures::Gtfs, service_id: &str, date: ch
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_cta_bus_realtime() {
-        let api_key = "INSERTAPIKEYHERE";
-        let gtfs_url = "https://www.transitchicago.com/downloads/sch_data/google_transit.zip";
-        
-        println!("Loading GTFS from {}", gtfs_url);
-        let gtfs = gtfs_structures::Gtfs::from_url_async(gtfs_url)
-            .await
-            .expect("Failed to load GTFS");
+    #[test]
+    fn test_split_predictions() {
+        // Mock GTFS (minimal)
+        let gtfs = gtfs_structures::Gtfs {
+            trips: HashMap::new(),
+            calendar: HashMap::new(),
+            calendar_dates: HashMap::new(),
+            ..Default::default()
+        };
 
-        println!("GTFS loaded with {} trips", gtfs.trips.len());
+        let vehicles: Vec<Vehicle> = vec![];
 
-        let result = get_cta_bus_gtfs_rt(&gtfs, api_key).await;
+        let pred_json = r#"
+        [
+            {
+				"tmstmp": "1769429165000",
+				"typ": "A",
+				"stpnm": "Michigan & E. Wacker",
+				"stpid": "1121",
+				"vid": "8684",
+				"dstp": 5578,
+				"rt": "20",
+				"rtdd": "20",
+				"rtdir": "Eastbound",
+				"des": "Illinois Center",
+				"prdtm": "1769429641000",
+				"tablockid": "20 -801",
+				"tatripid": "88392860", 
+				"origtatripno": "273982351",
+				"dly": false,
+				"dyn": 0,
+				"prdctdn": "6",
+				"zone": "",
+				"psgld": "",
+				"stst": 19620,
+				"stsd": "2026-01-26",
+				"flagstop": 0
+			},
+			{
+				"tmstmp": "1769429165000",
+				"typ": "D",
+				"stpnm": "Columbus & Randolph",
+				"stpid": "8613",
+				"vid": "8684",
+				"dstp": 7839,
+				"rt": "20",
+				"rtdd": "20",
+				"rtdir": "Westbound",
+				"des": "Austin",
+				"prdtm": "1769430313000",
+				"tablockid": "20 -801",
+				"tatripid": "88393004",
+				"origtatripno": "273982478",
+				"dly": false,
+				"dyn": 0,
+				"prdctdn": "18",
+				"zone": "",
+				"psgld": "",
+				"stst": 23100,
+				"stsd": "2026-01-26",
+				"flagstop": 0
+			}
+        ]"#;
+
+        let preds: Vec<Prediction> = serde_json::from_str(pred_json).expect("Failed to parse mock predictions");
         
-        match result {
-            Ok(feed) => {
-                println!("Successfully fetched FeedMessage");
-                println!("Header timestamp: {:?}", feed.header.timestamp);
-                println!("Entity count: {}", feed.entity.len());
-                
-                if let Some(first) = feed.entity.first() {
-                    println!("Sample entity: {:?}", first);
-                }
-                
-                // Assert we got some entities (unless it's 3AM and no buses are running, but CTA usually runs)
-                assert!(!feed.entity.is_empty(), "Feed should not be empty");
-            }
-            Err(e) => {
-                panic!("Error fetching GTFS-RT: {}", e);
+        let mut predictions_map: HashMap<String, Vec<Prediction>> = HashMap::new();
+        predictions_map.insert("8684".to_string(), preds);
+
+        let entities = process_cta_data(&gtfs, vehicles, predictions_map);
+
+        // Verification
+        println!("Generated {} entities", entities.len());
+        for e in &entities {
+            println!("Entity ID: {}", e.id);
+            if let Some(tu) = &e.trip_update {
+                println!("  TU Trip ID found: {:?}", tu.trip.trip_id);
             }
         }
+
+        // Should have 2 TripUpdate entities (one for each tatripid)
+        let tu_count = entities.iter().filter(|e| e.trip_update.is_some()).count();
+        assert_eq!(tu_count, 2, "Should produce 2 trip updates");
+        
+        let ids: Vec<&String> = entities.iter().map(|e| &e.id).collect();
+        assert!(ids.contains(&&"tu_8684_88392860".to_string()));
+        assert!(ids.contains(&&"tu_8684_88393004".to_string()));
     }
 
     #[test]
