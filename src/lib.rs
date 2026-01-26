@@ -136,14 +136,53 @@ where
 }
 
 fn parse_cta_timestamp(s: &str) -> Option<i64> {
+    use chrono::{TimeZone, Utc};
+    use chrono_tz::America::Chicago;
+
     // Try parsing as unix milliseconds first
     if let Ok(ms) = s.parse::<i64>() {
         return Some(ms / 1000);
     }
-    // Fallback to "YYYYMMDD HH:MM" format
-    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d %H:%M")
-        .map(|dt| dt.and_utc().timestamp())
-        .ok()
+    
+    // Parse "YYYYMMDD HH:MM:SS" with Chicago timezone
+    if let Ok(naive_dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d %H:%M:%S") {
+        match Chicago.from_local_datetime(&naive_dt) {
+            chrono::MappedLocalTime::Single(dt) => return Some(dt.with_timezone(&Utc).timestamp()),
+            chrono::MappedLocalTime::Ambiguous(min, max) => {
+                let now = Utc::now();
+                let min_diff = (now.signed_duration_since(min.with_timezone(&Utc))).abs();
+                let max_diff = (now.signed_duration_since(max.with_timezone(&Utc))).abs();
+                
+                if min_diff < max_diff {
+                    return Some(min.with_timezone(&Utc).timestamp());
+                } else {
+                    return Some(max.with_timezone(&Utc).timestamp());
+                }
+            },
+            chrono::MappedLocalTime::None => return None,
+        }
+    }
+
+    // Fallback to "YYYYMMDD HH:MM" format (old format, just in case)
+    if let Ok(naive_dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d %H:%M") {
+         match Chicago.from_local_datetime(&naive_dt) {
+            chrono::MappedLocalTime::Single(dt) => return Some(dt.with_timezone(&Utc).timestamp()),
+             chrono::MappedLocalTime::Ambiguous(min, max) => {
+                 // Same logic for minutes resolution if needed
+                let now = Utc::now();
+                let min_diff = (now.signed_duration_since(min.with_timezone(&Utc))).abs();
+                let max_diff = (now.signed_duration_since(max.with_timezone(&Utc))).abs();
+                if min_diff < max_diff {
+                    return Some(min.with_timezone(&Utc).timestamp());
+                } else {
+                    return Some(max.with_timezone(&Utc).timestamp());
+                }
+             },
+            chrono::MappedLocalTime::None => return None,
+        }
+    }
+    
+    None
 }
 
 pub async fn get_cta_bus_gtfs_rt(
@@ -162,7 +201,7 @@ pub async fn get_cta_bus_gtfs_rt(
     for chunk in chunks {
         let routes_arg = chunk.join(",");
         let url = format!(
-            "https://www.ctabustracker.com/bustime/api/v3/getvehicles?key={}&rt={}&format=json&unixTime=true",
+            "https://www.ctabustracker.com/bustime/api/v3/getvehicles?key={}&rt={}&format=json&tmres=s",
             api_key, routes_arg
         );
         let client_clone = client.clone();
@@ -208,7 +247,7 @@ pub async fn get_cta_bus_gtfs_rt(
     for chunk in vid_chunks {
         let vids_arg = chunk.join(",");
         let url = format!(
-            "https://www.ctabustracker.com/bustime/api/v3/getpredictions?key={}&vid={}&format=json&unixTime=true",
+            "https://www.ctabustracker.com/bustime/api/v3/getpredictions?key={}&vid={}&format=json&unixTime=true&tmres=s",
             api_key, vids_arg
         );
         let client_clone = client.clone();
@@ -563,20 +602,23 @@ mod tests {
 
     #[test]
     fn test_parse_cta_timestamp_logic() {
+        use chrono::TimeZone;
+        use chrono_tz::America::Chicago;
         // Test unix timestamp (milliseconds)
         // 1769429020000 ms -> 1769429020 s
         assert_eq!(parse_cta_timestamp("1769429020000"), Some(1769429020));
 
-        // Test string format
-        // "20260126 06:05" -> 2026-01-26 06:05:00 Treated as UTC by current logic
-        // Note: chrono::NaiveDate::from_ymd_opt is deprecated in newer chrono versions in favor of NaiveDate::from_ymd, 
-        // but let's stick to what likely works or use NaiveDate::from_ymd_opt if available.
-        // Actually, let's use NaiveDate::from_ymd_opt.
-        let expected_dt = chrono::NaiveDate::from_ymd_opt(2026, 1, 26).unwrap()
-            .and_hms_opt(6, 5, 0).unwrap();
-        let expected_ts = expected_dt.and_utc().timestamp();
+        // Test string format with seconds
+        // "20260126 06:05:30"
+        let expected_dt = Chicago.ymd(2026, 1, 26).and_hms(6, 5, 30);
+        let expected_ts = expected_dt.with_timezone(&chrono::Utc).timestamp();
         
-        assert_eq!(parse_cta_timestamp("20260126 06:05"), Some(expected_ts));
+        assert_eq!(parse_cta_timestamp("20260126 06:05:30"), Some(expected_ts));
+        
+        // Test fallback (no seconds)
+        let expected_dt_nosec = Chicago.ymd(2026, 1, 26).and_hms(6, 5, 0);
+        let expected_ts_nosec = expected_dt_nosec.with_timezone(&chrono::Utc).timestamp();
+        assert_eq!(parse_cta_timestamp("20260126 06:05"), Some(expected_ts_nosec));
         
         // Test invalid
         assert_eq!(parse_cta_timestamp("invalid"), None);
