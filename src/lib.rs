@@ -151,7 +151,7 @@ pub async fn get_cta_bus_gtfs_rt(
     for chunk in chunks {
         let routes_arg = chunk.join(",");
         let url = format!(
-            "https://www.ctabustracker.com/bustime/api/v3/getvehicles?key={}&rt={}&format=json",
+            "https://www.ctabustracker.com/bustime/api/v3/getvehicles?key={}&rt={}&format=json&unixTime=true",
             api_key, routes_arg
         );
         let client_clone = client.clone();
@@ -197,7 +197,7 @@ pub async fn get_cta_bus_gtfs_rt(
     for chunk in vid_chunks {
         let vids_arg = chunk.join(",");
         let url = format!(
-            "https://www.ctabustracker.com/bustime/api/v3/getpredictions?key={}&vid={}&format=json",
+            "https://www.ctabustracker.com/bustime/api/v3/getpredictions?key={}&vid={}&format=json&unixTime=true",
             api_key, vids_arg
         );
         let client_clone = client.clone();
@@ -284,9 +284,7 @@ pub async fn get_cta_bus_gtfs_rt(
         let mut stop_time_updates = Vec::new();
         if let Some(preds) = all_predictions.get(&vehicle.vid) {
              for p in preds {
-                 let arr_time = chrono::NaiveDateTime::parse_from_str(&p.prdtm, "%Y%m%d %H:%M")
-                        .map(|dt| dt.and_utc().timestamp())
-                        .ok();
+                 let arr_time = p.prdtm.parse::<i64>().ok().map(|ms| ms / 1000);
                  
                  if let Some(timestamp) = arr_time {
                      stop_time_updates.push(gtfs_realtime::trip_update::StopTimeUpdate {
@@ -345,9 +343,8 @@ pub async fn get_cta_bus_gtfs_rt(
                 stop_id: None,
                 current_status: None,
                 timestamp: Some(
-                    chrono::NaiveDateTime::parse_from_str(&vehicle.tmstmp, "%Y%m%d %H:%M")
-                        .map(|dt| dt.and_utc().timestamp() as u64)
-                        .unwrap_or(0),
+                    vehicle.tmstmp.parse::<u64>().ok().map(|ms| ms / 1000).unwrap_or(0)
+                        
                 ),
                 congestion_level: None,
                 occupancy_status: None,
