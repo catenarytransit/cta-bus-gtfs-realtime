@@ -64,7 +64,7 @@ pub struct Prediction {
     pub rtdd: String,
     pub rtdir: String,
     pub des: String,
-    pub prdtm: String, // Predicted time YYYYMMDD HH:MM
+    pub prdtm: String, // Predicted time (Unix timestamp ms or YYYYMMDD HH:MM)
     pub tablockid: String,
     pub tatripid: String,
     pub origtatripno: String,
@@ -249,92 +249,20 @@ pub async fn get_cta_bus_gtfs_rt(
         trips_by_route.entry(&trip.route_id).or_default().push(trip);
     }
 
+    // 1. Process Vehicles (VehiclePosition)
     for vehicle in all_vehicles {
-        let mut trip_descriptor = gtfs_realtime::TripDescriptor {
-            trip_id: None,
-            route_id: Some(vehicle.rt.clone()),
-            direction_id: None, 
-            start_time: vehicle.stst.map(|s| {
-                let h = s / 3600;
-                let m = (s % 3600) / 60;
-                let sec = s % 60;
-                format!("{:02}:{:02}:{:02}", h, m, sec)
-            }),
-            start_date: vehicle.stsd.as_ref().map(|d| d.replace("-", "")),
-            schedule_relationship: None,
-            modified_trip: None,
-        };
-
-        if let (route_id, Some(stst), Some(stsd_str)) = (&vehicle.rt, vehicle.stst, vehicle.stsd.as_ref()) {
-             // Try to find a match
-             if let Some(trips) = trips_by_route.get(route_id.as_str()) {
-                 let date_part = chrono::NaiveDate::parse_from_str(stsd_str, "%Y-%m-%d").ok();
-                 
-                 if let Some(date) = date_part {
-                     for trip in trips {
-                         // Check service date
-                         if !service_runs_on_date(gtfs, &trip.service_id, date) {
-                             continue;
-                         }
-                         
-                         // Check start time (arrival at first stop)
-                         if let Some(first_stop) = trip.stop_times.first() {
-                             if first_stop.arrival_time == Some(stst as u32) {
-                                 // Found a match!
-                                 trip_descriptor.trip_id = Some(trip.id.clone());
-                                 trip_descriptor.direction_id = trip.direction_id.map(|d| d as u32);
-                                 break;
-                             }
-                         }
-                     }
-                 }
-             }
-        }
-
-        // Process predictions into StopTimeUpdate if matching trip found (or even if not? usually implies trip)
-        let mut stop_time_updates = Vec::new();
-        if let Some(preds) = all_predictions.get(&vehicle.vid) {
-             for p in preds {
-                 let arr_time = parse_cta_timestamp(&p.prdtm);
-                 
-                 if let Some(timestamp) = arr_time {
-                     stop_time_updates.push(gtfs_realtime::trip_update::StopTimeUpdate {
-                         stop_sequence: None, // API doesn't give sequence easily, maybe stpid mapping?
-                         stop_id: Some(p.stpid.clone()),
-                         arrival: Some(gtfs_realtime::trip_update::StopTimeEvent {
-                             delay: None,
-                             time: Some(timestamp),
-                             uncertainty: None,
-                                         scheduled_time: None,
-                         }),
-                         departure: None,// CTA 'prdtm' is prediction time. arriving/departing logic? 'typ' A/D.
-                                         // 'typ': "A" for arrival/predicted time. "D" for departure.
-                                         // If typ A, put in arrival.
-                                         // Usually bus stops are points, so arrival~=departure.
-                         departure_occupancy_status: None,
-                         schedule_relationship: None,
-                         stop_time_properties: None,
-                     });
-                 }
-             }
-        }
+        let trip_descriptor = match_trip(
+            gtfs,
+            &trips_by_route,
+            &vehicle.rt,
+            vehicle.stst,
+            vehicle.stsd.as_deref(),
+        );
 
         let entity = FeedEntity {
-            id: vehicle.vid.clone(),
+            id: format!("vp_{}", vehicle.vid),
             is_deleted: Some(false),
-            trip_update: Some(gtfs_realtime::TripUpdate {
-                trip: trip_descriptor.clone(),
-                vehicle: Some(gtfs_realtime::VehicleDescriptor {
-                    id: Some(vehicle.vid.clone()),
-                    label: Some(vehicle.vid.clone()),
-                    license_plate: None,
-                    wheelchair_accessible: None,
-                }),
-                stop_time_update: stop_time_updates,
-                timestamp: None,
-                delay: None,
-                trip_properties: None,
-            }),
+            trip_update: None,
             vehicle: Some(VehiclePosition {
                 trip: Some(trip_descriptor),
                 vehicle: Some(gtfs_realtime::VehicleDescriptor {
@@ -348,7 +276,7 @@ pub async fn get_cta_bus_gtfs_rt(
                     longitude: vehicle.lon as f32,
                     bearing: Some(vehicle.hdg as f32),
                     odometer: None,
-                    speed: vehicle.spd.map(|s| s as f32 * 0.44704), // Assuming mph -> m/s
+                    speed: vehicle.spd.map(|s| s as f32 * 0.44704), // mph -> m/s
                 }),
                 current_stop_sequence: None,
                 stop_id: None,
@@ -369,6 +297,79 @@ pub async fn get_cta_bus_gtfs_rt(
         entities.push(entity);
     }
 
+    // 2. Process Predictions (TripUpdate), grouped by (vid, tatripid)
+    let mut predictions_by_trip: HashMap<(String, String), Vec<Prediction>> = HashMap::new();
+    for (vid, preds) in all_predictions {
+        for p in preds {
+            predictions_by_trip
+                .entry((vid.clone(), p.tatripid.clone()))
+                .or_default()
+                .push(p);
+        }
+    }
+
+    for ((vid, tatripid), preds) in predictions_by_trip {
+        if preds.is_empty() {
+            continue;
+        }
+        let first_p = &preds[0];
+        
+        // Use the first prediction's metadata to match the trip
+        let trip_descriptor = match_trip(
+            gtfs,
+            &trips_by_route,
+            &first_p.rt,
+            first_p.stst,
+            first_p.stsd.as_deref(),
+        );
+
+        let mut stop_time_updates = Vec::new();
+        for p in preds {
+            let arr_time = parse_cta_timestamp(&p.prdtm);
+
+            if let Some(timestamp) = arr_time {
+                stop_time_updates.push(gtfs_realtime::trip_update::StopTimeUpdate {
+                    stop_sequence: None,
+                    stop_id: Some(p.stpid.clone()),
+                    arrival: Some(gtfs_realtime::trip_update::StopTimeEvent {
+                        delay: None,
+                        time: Some(timestamp),
+                        uncertainty: None,
+                        scheduled_time: None,
+                    }),
+                    departure: None, 
+                    departure_occupancy_status: None,
+                    schedule_relationship: None,
+                    stop_time_properties: None,
+                });
+            }
+        }
+
+        let entity = FeedEntity {
+            id: format!("tu_{}_{}", vid, tatripid),
+            is_deleted: Some(false),
+            trip_update: Some(gtfs_realtime::TripUpdate {
+                trip: trip_descriptor,
+                vehicle: Some(gtfs_realtime::VehicleDescriptor {
+                    id: Some(vid.clone()),
+                    label: Some(vid.clone()),
+                    license_plate: None,
+                    wheelchair_accessible: None,
+                }),
+                stop_time_update: stop_time_updates,
+                timestamp: None,
+                delay: None,
+                trip_properties: None,
+            }),
+            vehicle: None,
+            alert: None,
+            shape: None,
+            stop: None,
+            trip_modifications: None,
+        };
+        entities.push(entity);
+    }
+
     Ok(FeedMessage {
         header: FeedHeader {
             gtfs_realtime_version: "2.0".to_string(),
@@ -378,6 +379,51 @@ pub async fn get_cta_bus_gtfs_rt(
         },
         entity: entities,
     })
+}
+
+fn match_trip(
+    gtfs: &gtfs_structures::Gtfs,
+    trips_by_route: &HashMap<&str, Vec<&gtfs_structures::Trip>>,
+    route_id: &str,
+    stst: Option<i32>,
+    stsd: Option<&str>,
+) -> gtfs_realtime::TripDescriptor {
+    let mut trip_descriptor = gtfs_realtime::TripDescriptor {
+        trip_id: None,
+        route_id: Some(route_id.to_string()),
+        direction_id: None,
+        start_time: stst.map(|s| {
+            let h = s / 3600;
+            let m = (s % 3600) / 60;
+            let sec = s % 60;
+            format!("{:02}:{:02}:{:02}", h, m, sec)
+        }),
+        start_date: stsd.map(|d| d.replace("-", "")),
+        schedule_relationship: None,
+        modified_trip: None,
+    };
+
+    if let (Some(stst_val), Some(stsd_str)) = (stst, stsd) {
+        if let Some(trips) = trips_by_route.get(route_id) {
+            let date_part = chrono::NaiveDate::parse_from_str(stsd_str, "%Y-%m-%d").ok();
+
+            if let Some(date) = date_part {
+                for trip in trips {
+                    if !service_runs_on_date(gtfs, &trip.service_id, date) {
+                        continue;
+                    }
+                    if let Some(first_stop) = trip.stop_times.first() {
+                        if first_stop.arrival_time == Some(stst_val as u32) {
+                            trip_descriptor.trip_id = Some(trip.id.clone());
+                            trip_descriptor.direction_id = trip.direction_id.map(|d| d as u32);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trip_descriptor
 }
 
 fn service_runs_on_date(gtfs: &gtfs_structures::Gtfs, service_id: &str, date: chrono::NaiveDate) -> bool {
