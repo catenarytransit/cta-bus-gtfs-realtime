@@ -135,6 +135,17 @@ where
     }
 }
 
+fn parse_cta_timestamp(s: &str) -> Option<i64> {
+    // Try parsing as unix milliseconds first
+    if let Ok(ms) = s.parse::<i64>() {
+        return Some(ms / 1000);
+    }
+    // Fallback to "YYYYMMDD HH:MM" format
+    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d %H:%M")
+        .map(|dt| dt.and_utc().timestamp())
+        .ok()
+}
+
 pub async fn get_cta_bus_gtfs_rt(
     gtfs: &gtfs_structures::Gtfs,
     api_key: &str,
@@ -284,7 +295,7 @@ pub async fn get_cta_bus_gtfs_rt(
         let mut stop_time_updates = Vec::new();
         if let Some(preds) = all_predictions.get(&vehicle.vid) {
              for p in preds {
-                 let arr_time = p.prdtm.parse::<i64>().ok().map(|ms| ms / 1000);
+                 let arr_time = parse_cta_timestamp(&p.prdtm);
                  
                  if let Some(timestamp) = arr_time {
                      stop_time_updates.push(gtfs_realtime::trip_update::StopTimeUpdate {
@@ -343,8 +354,7 @@ pub async fn get_cta_bus_gtfs_rt(
                 stop_id: None,
                 current_status: None,
                 timestamp: Some(
-                    vehicle.tmstmp.parse::<u64>().ok().map(|ms| ms / 1000).unwrap_or(0)
-                        
+                    parse_cta_timestamp(&vehicle.tmstmp).unwrap_or(0) as u64
                 ),
                 congestion_level: None,
                 occupancy_status: None,
@@ -437,5 +447,26 @@ mod tests {
                 panic!("Error fetching GTFS-RT: {}", e);
             }
         }
+    }
+
+    #[test]
+    fn test_parse_cta_timestamp_logic() {
+        // Test unix timestamp (milliseconds)
+        // 1769429020000 ms -> 1769429020 s
+        assert_eq!(parse_cta_timestamp("1769429020000"), Some(1769429020));
+
+        // Test string format
+        // "20260126 06:05" -> 2026-01-26 06:05:00 Treated as UTC by current logic
+        // Note: chrono::NaiveDate::from_ymd_opt is deprecated in newer chrono versions in favor of NaiveDate::from_ymd, 
+        // but let's stick to what likely works or use NaiveDate::from_ymd_opt if available.
+        // Actually, let's use NaiveDate::from_ymd_opt.
+        let expected_dt = chrono::NaiveDate::from_ymd_opt(2026, 1, 26).unwrap()
+            .and_hms_opt(6, 5, 0).unwrap();
+        let expected_ts = expected_dt.and_utc().timestamp();
+        
+        assert_eq!(parse_cta_timestamp("20260126 06:05"), Some(expected_ts));
+        
+        // Test invalid
+        assert_eq!(parse_cta_timestamp("invalid"), None);
     }
 }
