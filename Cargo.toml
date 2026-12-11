@@ -1,6 +1,6 @@
 [package]
 name = "cta-bus-gtfs-realtime"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -8,7 +8,8 @@ chrono = "0.4"
 chrono-tz = "0.10"
 futures = "0.3"
 gtfs-realtime = "0.2"
-gtfs-structures = "0.46"
+gtfs-structures = "0.52.0"
+jiff = "0.2"
 reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

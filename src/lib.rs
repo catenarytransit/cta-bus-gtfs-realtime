@@ -482,7 +482,7 @@ fn service_runs_on_date(gtfs: &gtfs_structures::Gtfs, service_id: &str, date: ch
     // Check calendar_dates for exceptions
     if let Some(dates) = calendar_dates {
         for exception in dates {
-            if exception.date == date {
+            if gtfs_date_to_chrono(exception.date) == date {
                 return exception.exception_type == gtfs_structures::Exception::Added;
             }
         }
@@ -490,7 +490,7 @@ fn service_runs_on_date(gtfs: &gtfs_structures::Gtfs, service_id: &str, date: ch
 
     // Check calendar
     if let Some(cal) = calendar {
-        if date < cal.start_date || date > cal.end_date {
+        if date < gtfs_date_to_chrono(cal.start_date) || date > gtfs_date_to_chrono(cal.end_date) {
             return false;
         }
         match date.weekday() {
@@ -622,5 +622,35 @@ mod tests {
         
         // Test invalid
         assert_eq!(parse_cta_timestamp("invalid"), None);
+    }
+}
+
+// Convert civil dates only; retain the existing Chrono timezone arithmetic.
+fn gtfs_date_to_chrono(date: jiff::civil::Date) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(i32::from(date.year()), date.month() as u32, date.day() as u32)
+        .expect("Jiff civil date is representable in Chrono")
+}
+
+#[cfg(test)]
+mod gtfs_calendar_tests {
+    use super::*;
+    use gtfs_structures::{Calendar, CalendarDate, Exception, Gtfs};
+    use jiff::civil::Date;
+
+    #[test]
+    fn calendar_bounds_and_exceptions_use_civil_dates() {
+        let mut gtfs = Gtfs::default();
+        let id = "service".to_string();
+        let first = Date::new(2028, 2, 28).unwrap();
+        let leap = Date::new(2028, 2, 29).unwrap();
+        let last = Date::new(2028, 3, 1).unwrap();
+        let extra = Date::new(2028, 3, 2).unwrap();
+        gtfs.calendar.insert(id.clone(), Calendar { id: id.clone(), start_date: first, end_date: last, monday: true, tuesday: true, wednesday: true, thursday: false, friday: false, saturday: false, sunday: false });
+        gtfs.calendar_dates.insert(id.clone(), vec![CalendarDate { service_id: id.clone(), date: leap, exception_type: Exception::Deleted }, CalendarDate { service_id: id.clone(), date: extra, exception_type: Exception::Added }]);
+        assert!(service_runs_on_date(&gtfs, &id, gtfs_date_to_chrono(first)));
+        assert!(!service_runs_on_date(&gtfs, &id, gtfs_date_to_chrono(leap)));
+        assert!(service_runs_on_date(&gtfs, &id, gtfs_date_to_chrono(last)));
+        assert!(service_runs_on_date(&gtfs, &id, gtfs_date_to_chrono(extra)));
+        assert!(!service_runs_on_date(&gtfs, &id, chrono::NaiveDate::from_ymd_opt(2028, 3, 3).unwrap()));
     }
 }
